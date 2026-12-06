@@ -45,7 +45,20 @@ class MediaServer(
     private fun notFound(): Response =
         NanoHTTPD.newFixedLengthResponse(Status.NOT_FOUND, NanoHTTPD.MIME_PLAINTEXT, "Not found")
 
-    override fun serve(session: IHTTPSession): Response {
+    private fun cors(r: Response): Response {
+        r.addHeader("Access-Control-Allow-Origin", "*")
+        r.addHeader("Access-Control-Allow-Headers", "Range, Content-Type")
+        r.addHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        r.addHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+        return r
+    }
+
+    override fun serve(session: IHTTPSession): Response = cors(serveInner(session))
+
+    private fun serveInner(session: IHTTPSession): Response {
+        if (session.method == NanoHTTPD.Method.OPTIONS) {
+            return NanoHTTPD.newFixedLengthResponse(Status.OK, NanoHTTPD.MIME_PLAINTEXT, "")
+        }
         val parts = session.uri.split("/").filter { it.isNotEmpty() }
         if (parts.size < 2 || parts[0] != "m") return notFound()
         val entry = parts[1].toIntOrNull()?.let { registry[it] } ?: return notFound()

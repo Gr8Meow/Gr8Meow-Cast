@@ -288,14 +288,14 @@ fun Header(subtitle: String, trailing: @Composable () -> Unit = {}) {
 fun CastScreen(vm: CastViewModel, onAdd: () -> Unit, onDevices: () -> Unit) {
     val t = LocalMeow.current
     val e = vm.queue.getOrNull(vm.index)
-    val dev = vm.selected
+    val target = vm.targetName
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
         Header("by Gr8Meow") {
             MButton(
-                text = dev?.name ?: "Pick TV",
+                text = target ?: "Pick TV",
                 filled = false,
                 icon = Ic.Tv,
                 modifier = Modifier.width(150.dp),
@@ -327,9 +327,9 @@ fun CastScreen(vm: CastViewModel, onAdd: () -> Unit, onDevices: () -> Unit) {
         Spacer(Modifier.height(2.dp))
         val sub = when {
             e == null -> "Add videos, music or photos"
-            dev == null -> "Pick a TV to start casting"
-            vm.playing -> "Casting to ${dev.name}"
-            else -> "Ready on ${dev.name}"
+            target == null -> "Pick a TV to start casting"
+            vm.playing -> "Casting to $target"
+            else -> "Ready on $target"
         }
         MText(sub, color = t.muted, size = 13)
         Spacer(Modifier.height(12.dp))
@@ -475,17 +475,55 @@ fun DevicesScreen(vm: CastViewModel) {
         }
         Spacer(Modifier.height(14.dp))
 
+        if (vm.gAvailable) {
+            MText("Google Cast (Android TV / Chromecast)", weight = FontWeight.Bold, size = 16)
+            Spacer(Modifier.height(2.dp))
+            MText("Best choice for Android TVs", color = t.muted, size = 12)
+            Spacer(Modifier.height(8.dp))
+            if (vm.gDevices.isEmpty()) {
+                MCard(Modifier.fillMaxWidth()) {
+                    MText(
+                        "No Cast TVs found yet. Check that the phone and TV are on the same Wi-Fi, allow the permission if asked, then tap refresh.",
+                        Modifier.padding(16.dp), color = t.muted, maxLines = 5
+                    )
+                }
+            }
+            for (d in vm.gDevices) {
+                val on = vm.mode == 1 && vm.gName == d.name
+                MCard(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    onClick = { vm.selectGoogle(d) },
+                    border = if (on) t.accent else null
+                ) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        MIcon(Ic.Cast, if (on) t.accent else t.muted, 28.dp)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            MText(d.name, weight = FontWeight.Bold, size = 16)
+                            MText("Google Cast", color = t.muted, size = 12)
+                        }
+                        if (on) MText(
+                            if (vm.gReady) "Connected" else "Connecting…",
+                            color = t.accent, size = 12, weight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+
+        MText("DLNA TVs (Samsung, LG, Sony…)", weight = FontWeight.Bold, size = 16)
+        Spacer(Modifier.height(8.dp))
         if (vm.devices.isEmpty()) {
             MCard(Modifier.fillMaxWidth()) {
                 MText(
-                    if (vm.scanning) "Searching…" else
-                        "No TVs found yet. Turn the TV on, connect the phone and TV to the same Wi-Fi, then tap the refresh button.",
-                    Modifier.padding(16.dp), color = t.muted, maxLines = 5
+                    if (vm.scanning) "Searching…" else "No DLNA TVs found.",
+                    Modifier.padding(16.dp), color = t.muted, maxLines = 3
                 )
             }
         }
         for (d in vm.devices) {
-            val on = vm.selected?.usn == d.usn
+            val on = vm.mode == 0 && vm.selected?.usn == d.usn
             MCard(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 onClick = { vm.select(d) },

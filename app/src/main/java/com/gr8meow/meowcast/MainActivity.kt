@@ -13,11 +13,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        val need = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 33) {
+            need.add(Manifest.permission.POST_NOTIFICATIONS)
+            need.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            need.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+        val missing = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         setContent { MeowCastApp(vm) }
     }
 }

@@ -15,6 +15,16 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.MediaInfo
+import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaMetadata
+import com.google.android.gms.cast.MediaSeekOptions
+import com.google.android.gms.cast.MediaStatus
+import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastSession
+import com.google.android.gms.cast.framework.SessionManagerListener
+import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,6 +33,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+
+class GDevice(val id: String, val name: String, val route: MediaRouter.RouteInfo)
 
 class CastViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -50,6 +62,17 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var repeat by mutableIntStateOf(0) // 0 off, 1 all, 2 one
         private set
+    var mode by mutableIntStateOf(0) // 0 = DLNA, 1 = Google Cast
+        private set
+    val gDevices = mutableStateListOf<GDevice>()
+    var gName by mutableStateOf<String?>(null)
+        private set
+    var gReady by mutableStateOf(false)
+        private set
+    var gAvailable by mutableStateOf(true)
+        private set
+    val targetName: String?
+        get() = if (mode == 1) gName else selected?.name
     var status by mutableStateOf<String?>(null)
     var goDevices by mutableStateOf(false)
 
@@ -63,8 +86,89 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
     private var userStopped = false
     private var lastState = ""
 
+    private var castCtx: CastContext? = null
+    private var router: MediaRouter? = null
+
+    private val routerCb = object : MediaRouter.Callback() {
+        override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) { refreshRoutes() }
+        override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) { refreshRoutes() }
+        override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) { refreshRoutes() }
+    }
+
+    private val sessionListener = object : SessionManagerListener<CastSession> {
+        override fun onSessionStarting(s: CastSession) {}
+        override fun onSessionStarted(s: CastSession, id: String) {
+            gReady = true
+            try { volume = (s.volume * 100).toFloat() } catch (_: Exception) {}
+            status = "Connected to ${gName ?: "TV"}"
+        }
+        override fun onSessionStartFailed(s: CastSession, error: Int) {
+            gReady = false
+            status = "Couldn't connect to the TV (code $error)"
+        }
+        override fun onSessionEnding(s: CastSession) {}
+        override fun onSessionEnded(s: CastSession, error: Int) {
+            gReady = false
+            if (mode == 1) {
+                pollJob?.cancel()
+                playing = false
+                started = false
+            }
+        }
+        override fun onSessionResuming(s: CastSession, id: String) {}
+        override fun onSessionResumed(s: CastSession, wasSuspended: Boolean) { gReady = true }
+        override fun onSessionResumeFailed(s: CastSession, error: Int) { gReady = false }
+        override fun onSessionSuspended(s: CastSession, reason: Int) {}
+    }
+
     init {
+        initGoogleCast()
         scan()
+    }
+
+    private fun initGoogleCast() {
+        try {
+            val cc = CastContext.getSharedInstance(ctx)
+            val sel = cc.mergedSelector ?: throw IllegalStateException("no selector")
+            castCtx = cc
+            val mr = MediaRouter.getInstance(ctx)
+            router = mr
+            mr.addCallback(sel, routerCb, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
+            cc.sessionManager.addSessionManagerListener(sessionListener, CastSession::class.java)
+            refreshRoutes()
+        } catch (e: Exception) {
+            gAvailable = false
+        }
+    }
+
+    private fun refreshRoutes() {
+        val mr = router ?: return
+        val sel = castCtx?.mergedSelector ?: return
+        val list = mr.routes.filter { !it.isDefault && it.matchesSelector(sel) }
+        gDevices.clear()
+        gDevices.addAll(list.map { GDevice(it.id, it.name, it) })
+    }
+
+    private fun gClient(): RemoteMediaClient? =
+        castCtx?.sessionManager?.currentCastSession?.remoteMediaClient
+
+    fun selectGoogle(d: GDevice) {
+        val old = controller
+        if (mode == 0 && old != null && started) {
+            viewModelScope.launch(Dispatchers.IO) { try { old.stop() } catch (_: Exception) {} }
+        }
+        pollJob?.cancel()
+        playing = false
+        started = false
+        mode = 1
+        gName = d.name
+        val same = router?.selectedRoute?.id == d.route.id &&
+            castCtx?.sessionManager?.currentCastSession?.isConnected == true
+        gReady = same
+        if (!same) {
+            status = "Connecting to ${d.name}…"
+            router?.selectRoute(d.route)
+        }
     }
 
     // ---- theme ----
@@ -75,6 +179,7 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- devices ----
     fun scan() {
+        refreshRoutes()
         if (scanning) return
         scanning = true
         viewModelScope.launch {
@@ -86,7 +191,7 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
             devices.clear()
             devices.addAll(found)
             val last = prefs.getString("lastDevice", null)
-            if (selected == null && last != null) {
+            if (selected == null && mode == 0 && last != null) {
                 found.firstOrNull { it.usn == last }?.let { select(it) }
             }
             scanning = false
@@ -96,12 +201,18 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
 
     fun select(d: CastDevice) {
         val old = controller
-        if (old != null && started) {
+        if (mode == 0 && old != null && started) {
             viewModelScope.launch(Dispatchers.IO) { try { old.stop() } catch (_: Exception) {} }
         }
         pollJob?.cancel()
         playing = false
         started = false
+        if (mode == 1) {
+            try { castCtx?.sessionManager?.endCurrentSession(true) } catch (_: Exception) {}
+            gReady = false
+            gName = null
+        }
+        mode = 0
         selected = d
         controller = DlnaController(d)
         prefs.edit().putString("lastDevice", d.usn).apply()
@@ -127,7 +238,7 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
             queue.add(e)
         }
         if (wasEmpty && queue.isNotEmpty()) index = 0
-        if (selected == null && queue.isNotEmpty()) {
+        if (targetName == null && queue.isNotEmpty()) {
             status = "Now pick your TV in the Devices tab"
         }
     }
@@ -218,10 +329,13 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
     // ---- playback ----
     fun play(i: Int) {
         if (i !in queue.indices) return
-        val dev = selected
-        if (dev == null) {
+        if ((mode == 0 && selected == null) || (mode == 1 && gName == null)) {
             status = "Pick your TV first"
             goDevices = true
+            return
+        }
+        if (mode == 1 && !gReady) {
+            status = "Still connecting to the TV, try again in a moment"
             return
         }
         val srv = ensureServer()
@@ -243,6 +357,39 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
         duration = 0
         playing = true
         startSvc()
+        if (mode == 1) {
+            val client = gClient()
+            if (client == null) {
+                playing = false
+                status = "Not connected to the TV"
+                return
+            }
+            try {
+                val url = "http://$ip:${srv.listeningPort}/m/${e.id}/${safeName(e.name)}"
+                val md = MediaMetadata(
+                    when (e.kind) {
+                        Kind.VIDEO -> MediaMetadata.MEDIA_TYPE_MOVIE
+                        Kind.AUDIO -> MediaMetadata.MEDIA_TYPE_MUSIC_TRACK
+                        Kind.IMAGE -> MediaMetadata.MEDIA_TYPE_PHOTO
+                    }
+                )
+                md.putString(MediaMetadata.KEY_TITLE, e.name)
+                val info = MediaInfo.Builder(url)
+                    .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+                    .setContentType(e.mime)
+                    .setMetadata(md)
+                    .build()
+                client.load(
+                    MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build()
+                )
+                startGPoll(e.kind)
+            } catch (ex: Exception) {
+                playing = false
+                status = "TV error: ${ex.message ?: "couldn't start"}"
+            }
+            return
+        }
+        val dev = selected ?: return
         val c = controller ?: DlnaController(dev).also { controller = it }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -307,6 +454,44 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun startGPoll(kind: Kind) {
+        pollJob?.cancel()
+        pollJob = viewModelScope.launch(Dispatchers.Main) {
+            var waited = 0
+            while (isActive) {
+                delay(1000)
+                val client = gClient() ?: break
+                val ms = client.mediaStatus
+                position = (client.approximateStreamPosition / 1000).toInt()
+                val d = client.streamDuration
+                if (d > 0) duration = (d / 1000).toInt()
+                val st = ms?.playerState ?: MediaStatus.PLAYER_STATE_UNKNOWN
+                playing = st == MediaStatus.PLAYER_STATE_PLAYING ||
+                    st == MediaStatus.PLAYER_STATE_BUFFERING ||
+                    st == MediaStatus.PLAYER_STATE_LOADING
+                if (st == MediaStatus.PLAYER_STATE_IDLE) {
+                    val reason = ms?.idleReason ?: MediaStatus.IDLE_REASON_NONE
+                    if (reason == MediaStatus.IDLE_REASON_ERROR) {
+                        playing = false
+                        status = "The TV can't play this file"
+                        break
+                    }
+                    if (reason == MediaStatus.IDLE_REASON_FINISHED && kind != Kind.IMAGE && !userStopped) {
+                        launchEnded()
+                        break
+                    }
+                    waited++
+                    if (waited > 20) {
+                        playing = false
+                        break
+                    }
+                } else {
+                    waited = 0
+                }
+            }
+        }
+    }
+
     private fun launchEnded() {
         viewModelScope.launch(Dispatchers.Main) {
             when {
@@ -325,8 +510,23 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
 
     fun togglePlay() {
         if (queue.isEmpty()) return
-        if (!started || controller == null) {
+        if (!started || (mode == 0 && controller == null)) {
             play(index.coerceAtLeast(0))
+            return
+        }
+        if (mode == 1) {
+            val client = gClient()
+            if (client == null) {
+                play(index.coerceAtLeast(0))
+                return
+            }
+            if (playing) {
+                client.pause()
+                playing = false
+            } else {
+                client.play()
+                playing = true
+            }
             return
         }
         val c = controller ?: return
@@ -361,9 +561,13 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
         pollJob?.cancel()
         playing = false
         position = 0
-        val c = controller
-        if (c != null) {
-            viewModelScope.launch(Dispatchers.IO) { try { c.stop() } catch (_: Exception) {} }
+        if (mode == 1) {
+            try { gClient()?.stop() } catch (_: Exception) {}
+        } else {
+            val c = controller
+            if (c != null) {
+                viewModelScope.launch(Dispatchers.IO) { try { c.stop() } catch (_: Exception) {} }
+            }
         }
         stopSvc()
     }
@@ -384,6 +588,15 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seek(sec: Int) {
+        if (mode == 1) {
+            val client = gClient() ?: return
+            position = sec
+            try {
+                client.seek(MediaSeekOptions.Builder().setPosition(sec * 1000L).build())
+            } catch (_: Exception) {
+            }
+            return
+        }
         val c = controller ?: return
         position = sec
         viewModelScope.launch(Dispatchers.IO) {
@@ -396,6 +609,10 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun applyVolume() {
+        if (mode == 1) {
+            try { castCtx?.sessionManager?.currentCastSession?.setVolume(volume / 100.0) } catch (_: Exception) {}
+            return
+        }
         val c = controller ?: return
         val v = volume.toInt()
         viewModelScope.launch(Dispatchers.IO) {
@@ -409,9 +626,15 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         pollJob?.cancel()
+        try { router?.removeCallback(routerCb) } catch (_: Exception) {}
+        try {
+            castCtx?.sessionManager?.removeSessionManagerListener(sessionListener, CastSession::class.java)
+            castCtx?.sessionManager?.endCurrentSession(true)
+        } catch (_: Exception) {
+        }
         try { server?.stop() } catch (_: Exception) {}
         val c = controller
-        if (c != null && started) {
+        if (c != null && started && mode == 0) {
             Thread { try { c.stop() } catch (_: Exception) {} }.start()
         }
         stopSvc()

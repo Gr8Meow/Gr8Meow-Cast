@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MeowCast" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/meow_bg</item>
+        <item name="android:statusBarColor">@color/meow_bg</item>
+        <item name="android:navigationBarColor">@color/meow_side</item>
+    </style>
+</resources>
